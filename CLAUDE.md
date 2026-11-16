@@ -70,6 +70,14 @@ Non-negotiable, because the package is the artefact that spreads:
 
 ## The chapter contract — non-negotiable
 
+> **Superseded for every chapter that is rebuilt (Sebastian, 2026-11-16).**
+> After reading the pilot he chose the step form: sections are steps named
+> for their object, each running idea, code, output, reading, with no
+> Theory, Implementation and Application headings (`pilot/README.md`). The
+> contract below describes the chapters as they stand until each is rebuilt.
+> How a chapter is rebuilt is fixed in "Top down, with approval at every
+> level" below.
+
 Replaced the earlier "four beats" on 2026-09-12. The beats were a magazine
 device; no textbook is built that way and it was the most visible thing keeping
 this book out of the category it is aiming at. Every chapter now runs:
@@ -642,6 +650,42 @@ library. To look at the page before publishing, copy it to
 `D:/tmp/tidyaa_book/zz-pilot-preview.html` (the static server on port 4200)
 and delete the copy afterwards, because the publish script mirrors that
 folder.
+
+### Top down, with approval at every level
+
+Set by Sebastian on 2026-11-16. The chapters were written as prose straight
+away by parallel agents, and the outline then found 71 sections with no
+stated reason for their place. From now on **no prose is written before the
+lines above it are approved**. `story/README.md` is the rule; in short:
+
+1. **Book** (`story/BOOK.md`): the claim, the story in a few lines, the order
+   of the chapters with a reason for every position.
+2. **Chapter** (head of `story/NN-slug.md`): one question, one claim, what the
+   chapter needs and hands on, the steps.
+3. **Paragraph** (body of `story/NN-slug.md`): one line per paragraph, saying
+   what it says and why it stands there. Read alone, the lines must give the
+   argument.
+4. **Prose**: each paragraph against its line, in the step form.
+5. **Cut and check**: a pass that only deletes, then `tools/pilot-check.py`.
+
+Stages 1 to 3 stop for Sebastian's approval, and a correction there is one
+line. Do not hand a chapter to a writing agent before its paragraph lines are
+approved, and do not let the agent that wrote a chapter check it. Chapters 9
+and 14 have lines taken from their pilot text; every other chapter starts at
+stage 2 once stage 1 is approved.
+
+```bash
+python tools/build-story.py      # story/index.html, published as an Artifact for his comments
+```
+
+**Core first, the rest parked.** A rebuilt chapter keeps the core of the
+present one. Everything else it had goes on `PARKED.md` with its lines at the
+baseline commit, its size, where it could return and a status, so that it can
+be put back later and in the right place. A parked entry returns by becoming
+a line in the story file first. `python tools/parked-check.py` fails when a
+label, a citation or a callout title has gone and is on no line of the list;
+arguments without a label have to be found by reading the old chapter against
+the new one. Fill the list in the same commit that rebuilds the chapter.
 
 ### Every comment lands in `REVIEW-LOG.md`
 

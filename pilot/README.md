@@ -121,3 +121,12 @@ Two kinds only.
 `<slug>.notes.md` beside it: the old sections mapped to the new ones, every
 piece of the present chapter that is not in the pilot with the place it would
 move to, what was added, and the choices that were made on the way.
+
+## Where prose comes from
+
+Since 16 November 2026 a chapter is not written in this form straight away.
+Its question, claim and steps are fixed first, then one line per paragraph
+(`story/README.md`), and prose follows the approved lines. The two pilot
+chapters were written before that rule; their lines in `story/` were taken
+from the finished text. What a rebuilt chapter leaves out goes on
+`PARKED.md`.

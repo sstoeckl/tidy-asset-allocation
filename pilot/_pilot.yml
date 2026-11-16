@@ -1,0 +1,40 @@
+# Shared settings of the pilot chapters. A pilot file renders standalone,
+# outside the book, so nothing of _quarto.yml reaches it; what the chapters
+# rely on is repeated here. Each pilot file names this file in its front
+# matter (metadata-files).
+bibliography: ../assets/bib/references.bib
+comments: false
+crossref:
+  chapters: false
+filters:
+  - at: pre-ast
+    path: ../tools/pilot-refs.lua
+execute:
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    comment: "#>"
+    collapse: true
+    dev: "ragg_png"
+    fig.align: "center"
+    fig.width: 7
+    fig.asp: 0.618
+    out.width: "90%"
+    dpi: 200
+format:
+  html:
+    theme: [cosmo, ../assets/css/custom.scss]
+    brand: ../_brand.yml
+    embed-resources: true
+    html-math-method: mathml
+    lightbox: false
+    code-link: false
+    code-copy: false
+    number-sections: true
+    toc: true
+    toc-depth: 2
+    toc-title: "On this page"
+    df-print: tibble
+    fig-align: center
+    link-external-newwindow: true

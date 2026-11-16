@@ -421,8 +421,8 @@ Measured facts that chapters must not contradict, verified on 6.2.0 by
   Found 2026-11-11; the file was left alone. Pin by branch
   (`@book-integration`), not by SHA, so that the lockfile records the branch
   as `RemoteRef` and appendix D can print it.
-- `.renvignore` keeps `code/`, `assets/cover/`, `slides/`, `_freeze/` and
-  `review/` out of dependency discovery: `code/` names `pak`, which readers
+- `.renvignore` keeps `code/`, `assets/cover/`, `slides/`, `_freeze/`,
+  `review/` and `pilot/` out of dependency discovery: `code/` names `pak`, which readers
   install and the book does not, and renv reported the project out of sync
   until it was excluded.
 
@@ -612,6 +612,36 @@ threads with the ArtifactComments tool when he says so. An outline reports
 the text as it stands. Rewrite a chapter's outline file after the chapter is
 restructured, never before, so that the outline stays a record of what the
 text does and not of what was planned.
+
+### The pilot of the step form
+
+Made 2026-11-16, after the three assessments of the outline
+(`review/assessment/`) disagreed on whether the three-act contract above
+should stay. `pilot/` holds chapters 9 and 14 rebuilt as a sequence of steps
+(idea, code, output, reading), beside the present chapters, which are
+untouched and remain the authority until Sebastian decides. The rules of the
+form are `pilot/README.md`; each pilot chapter has a `.notes.md` with the old
+sections mapped to the new ones, what moved out and where to, and the labels
+other chapters would have to re-point.
+
+```bash
+quarto render pilot/09-mean-variance.qmd --execute-dir .   # standalone, lands beside the source
+python tools/pilot-check.py pilot/09-mean-variance.html    # the form, measured; works on book pages too
+python tools/build-pilot.py                                # pilot/index.html, the page published as an Artifact
+```
+
+A pilot file is outside the book, so nothing of `_quarto.yml` reaches it:
+`pilot/_pilot.yml` repeats the knitr options and the bibliography,
+`--execute-dir .` gives it the project root (and with it renv), and
+`tools/pilot-refs.lua` turns a reference to another chapter into "Chapter N".
+Three traps met on the way: a shell heredoc collapses double backslashes, so
+write a `.qmd` with the Write and Edit tools; no line may begin with
+`@label.`, which pandoc reads as an example-list marker and which turns
+every reference to that label into "1"; and `ggrepel` is not in the project
+library. To look at the page before publishing, copy it to
+`D:/tmp/tidyaa_book/zz-pilot-preview.html` (the static server on port 4200)
+and delete the copy afterwards, because the publish script mirrors that
+folder.
 
 ### Every comment lands in `REVIEW-LOG.md`
 

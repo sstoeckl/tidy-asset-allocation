@@ -1,0 +1,950 @@
+---
+title: "Mean-Variance Optimization"
+metadata:
+  pagetitle: "Mean-Variance Optimization"
+  description-meta: "The mean-variance frontier in R with PortfolioAnalytics: the minimum-variance and the tangency portfolio on sixteen asset classes, how firmly a sample determines each, and where the reduction in volatility comes from."
+metadata-files:
+  - _pilot.yml
+---
+
+```{r}
+#| label: setup
+#| include: false
+source("R/_common.R")
+library(tidypm)
+library(knitr)
+stopifnot(grepl("Tidy_Asset_Allocation", .libPaths()[1], fixed = TRUE), isTRUE(tidyaa_pa_patched()))
+# a negative number inside a displayed formula goes in parentheses
+num <- function(x, d = 5) if (x < 0) sprintf("(%.*f)", d, x) else sprintf("%.*f", d, x)
+```
+
+An investor has to divide wealth among assets that differ in expected return,
+in volatility, and in the way they move together. @markowitz1952 showed that
+such a portfolio has to be judged as a whole, because its risk depends on the
+covariances between its assets as much as on their variances, and he turned the
+choice among portfolios into an optimization problem in two moments. This
+chapter states that problem, solves it for the sixteen asset classes of the
+modeled market, and examines the solutions.
+
+The allocation of this chapter is **strategic** in the sense of
+@sec-03-return-risk-and-the-investor-theory. It rests on long-run,
+unconditional estimates of means and covariances and does not respond to
+current conditions. Every moment is estimated on the full sample. No investor
+at the start of the sample knew these numbers, so the portfolios below describe
+the sample and could not have been held through it.
+@sec-25-backtesting-theory repeats the exercise with estimates that use past
+data only.
+
+After this chapter we can compute the variance of a portfolio from its weights,
+derive the minimum-variance and the tangency portfolio, solve for both under a
+long-only constraint with `PortfolioAnalytics`, and trace the efficient
+frontier between them. We can also check a solution before we use it and
+measure how firmly a sample determines it.
+
+The chapter uses the following packages.
+
+```{r}
+#| label: packages
+library(tidyverse)
+library(PortfolioAnalytics)
+library(tidypm)
+```
+
+The data are the sixteen risky class series that
+@sec-02-notation-and-data-simulated-market introduced. They enter in excess of
+the Treasury bill, the basis fixed in
+@sec-03-return-risk-and-the-investor-theory, and every mean is an arithmetic
+mean, because a variance is defined around it.
+
+```{r}
+#| label: data
+R  <- as_xts_pm(sim_class_returns_monthly, date, class, return)
+Re <- R - sim_riskfree_monthly$return          # in excess of the bill
+stopifnot(ncol(Re) == 16L, !anyNA(Re))
+```
+
+## The Sixteen Series in the Mean-Volatility Plane {#sec-09-mean-variance-plane}
+
+A mean-variance problem takes two numbers for every asset, a mean and a
+volatility, and one number for every pair of assets, a correlation. Before any
+optimizer runs, this step looks at those inputs in the plane in which the rest
+of the chapter is drawn, with volatility on the horizontal axis and mean excess
+return on the vertical axis.
+
+```{r}
+#| label: moments
+moments <- tibble(
+  asset = colnames(Re),
+  ret   = unname(colMeans(Re)) * 12,           # annualized arithmetic mean
+  vol   = unname(apply(Re, 2, sd)) * sqrt(12)  # annualized volatility
+) |>
+  mutate(dominated_by = map_int(asset, \(a)
+    sum(ret >= ret[asset == a] & vol <= vol[asset == a]) - 1L))
+
+pairwise <- cor(Re)[upper.tri(cor(Re))]
+round(c(vol_ratio = max(moments$vol) / min(moments$vol), mean_cor = mean(pairwise)), 2)
+```
+
+@sec-03-return-risk-and-the-investor-theory defined the comparison that this
+plane supports. One asset **dominates** another if it offers at least as high a
+mean at no higher a volatility, with one of the two strictly better, so that a
+dominating asset lies to the northwest of a dominated one. An asset that no
+other dominates is **efficient**. The column `dominated_by` counts, for each
+series, the other series to its northwest, and @fig-09-mu-sigma plots the
+sixteen series and marks the dominated ones.
+
+```{r}
+#| label: fig-09-mu-sigma
+#| fig-cap: "The sixteen risky series by annualized volatility and annualized mean excess return. Hollow points are dominated by at least one other series."
+#| code-fold: true
+#| code-summary: "Code for the figure"
+# five labels would run into a neighbor on their right and are placed elsewhere
+side <- c(UK_equity = "left", CH_credit = "left", UK_government = "low",
+          EU_government = "below", EU_credit = "above")
+moments |>
+  mutate(status = if_else(dominated_by > 0, "dominated", "efficient"),
+         side   = coalesce(unname(side[asset]), "right")) |>
+  ggplot(aes(vol, ret, shape = status)) +
+  geom_point(size = 2.6, colour = tidyaa_colors[["blue"]]) +
+  geom_text(aes(label = asset,
+                hjust = c(right = -0.12, left = 1.12, low = 1.12, below = 0.5, above = 0.7)[side],
+                vjust = c(right = 0.5, left = 0.5, low = 1.3, below = 1.9, above = -0.9)[side]),
+            size = 2.5) +
+  scale_shape_manual(values = c(dominated = 1, efficient = 16), name = NULL) +
+  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0.05, 0.3))) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "annualized volatility", y = "annualized mean excess return")
+```
+
+```{r}
+#| label: plane-claims
+#| include: false
+efficient <- moments$asset[moments$dominated_by == 0]
+stopifnot(length(efficient) < sum(moments$dominated_by > 0))   # most series are dominated
+```
+
+The inputs differ widely. The most volatile series has
+`r sprintf("%.1f", max(moments$vol) / min(moments$vol))` times the volatility
+of the least volatile one, and the pairwise correlations average
+`r sprintf("%.2f", mean(pairwise))`, so the universe offers both risk that can
+be avoided and risk that can be diversified.
+
+Of the `r nrow(moments)` series, `r sum(moments$dominated_by > 0)` are
+dominated. An investor who had to choose a single series would consider only
+the efficient ones,
+`r paste0("\x60", efficient, "\x60", collapse = ", ")`. The comparison says
+nothing yet about portfolios. A dominated series can still lower the risk of a
+portfolio that holds it, because its contribution there depends on its
+covariances with the other holdings, and the plane shows no covariances.
+
+## Portfolio Variance, and Two Assets by Hand {#sec-09-mean-variance-two-assets}
+
+The comparison of single assets ignores how they move together. This step
+states the variance of a portfolio, in which the co-movement appears, and
+evaluates it by hand for two assets, where every term is visible.
+
+Let $\boldsymbol{w}$ denote the vector of weights on $N$ assets,
+$\boldsymbol{\mu}$ the vector of their expected excess returns, and
+$\boldsymbol{\Sigma}$ the covariance matrix of those returns. The expected
+excess return and the variance of the portfolio are
+
+$$
+\mu_{\boldsymbol{w}} = \boldsymbol{w}'\boldsymbol{\mu},
+\qquad
+\sigma^2_{\boldsymbol{w}} = \boldsymbol{w}'\boldsymbol{\Sigma}\boldsymbol{w}.
+$$ {#eq-09-moments}
+
+The mean of a portfolio is the weighted average of the means of its assets.
+The variance does not aggregate in this way. Besides the variances, every
+covariance $\sigma_{ij}$ enters @eq-09-moments with the weight $w_i w_j$, and a
+small or negative covariance adds little or subtracts. @markowitz1952 made
+this the starting point of portfolio selection, and @markowitz1959 developed
+it into a full treatment. One implication is that a portfolio can have a lower
+volatility than each of its assets.
+
+With two assets the portfolio of lowest variance can be computed by hand.
+Write $\sigma_1$ and $\sigma_2$ for the two volatilities and
+$\sigma_{12} = \rho\,\sigma_1\sigma_2$ for the covariance, where $\rho$ is the
+correlation. Among all fully invested combinations, the variance is smallest
+at
+
+$$
+w_1 = \frac{\sigma_2^2 - \sigma_{12}}{\sigma_1^2 + \sigma_2^2 - 2\sigma_{12}},
+\qquad w_2 = 1 - w_1 .
+$$ {#eq-09-two-asset}
+
+We evaluate @eq-09-two-asset for `US_equity` and `US_government`, a series of
+high and a series of low volatility, and first compute the three inputs.
+
+```{r}
+#| label: two-asset-inputs
+pair <- c("US_equity", "US_government")
+s1   <- moments$vol[moments$asset == pair[1]]
+s2   <- moments$vol[moments$asset == pair[2]]
+rho  <- cor(Re[, pair])[1, 2]
+round(c(sigma_1 = s1, sigma_2 = s2, rho = rho), 4)
+```
+
+```{r}
+#| label: two-asset-solution
+#| include: false
+s12 <- rho * s1 * s2
+w1  <- (s2^2 - s12) / (s1^2 + s2^2 - 2 * s12)
+v2  <- sqrt(w1^2 * s1^2 + (1 - w1)^2 * s2^2 + 2 * w1 * (1 - w1) * s12)
+stopifnot(s1 > s2, rho < 0, v2 < s2)          # what the text says about the pair
+```
+
+The covariance is
+$\sigma_{12} = `r num(rho, 4)` \times `r sprintf("%.4f", s1)` \times `r sprintf("%.4f", s2)` = `r sprintf("%.5f", s12)`$.
+Substituting into @eq-09-two-asset gives
+
+$$
+w_1 = \frac{`r sprintf("%.5f", s2^2)` - `r num(s12)`}
+           {`r sprintf("%.5f", s1^2)` + `r sprintf("%.5f", s2^2)` - 2 \times `r num(s12)`}
+    = `r sprintf("%.4f", w1)`,
+$$
+
+so the combination of lowest variance holds `r sprintf("%.1f%%", 100 * w1)` in
+equity and the rest in government bonds. Its volatility follows from
+@eq-09-moments with two assets,
+
+$$
+\sigma_{\boldsymbol{w}}
+= \sqrt{w_1^2\sigma_1^2 + w_2^2\sigma_2^2 + 2 w_1 w_2 \sigma_{12}}
+= \sqrt{`r sprintf("%.5f", w1^2 * s1^2)` + `r sprintf("%.5f", (1 - w1)^2 * s2^2)`
+        + `r num(2 * w1 * (1 - w1) * s12)`}
+= `r sprintf("%.4f", v2)` .
+$$
+
+The portfolio has a volatility of `r sprintf("%.2f%%", 100 * v2)`, below the
+`r sprintf("%.2f%%", 100 * s2)` of the government series held alone. Adding a
+position in an asset with `r sprintf("%.1f", s1 / s2)` times the volatility
+lowers the risk of the whole, because the two series are negatively correlated
+and the cross term of @eq-09-moments is negative.
+
+The size of this gain depends on the correlation. @fig-09-two-asset draws
+every long-only combination of the two series in the mean-volatility plane,
+once at the sample correlation and once at each of four hypothetical values,
+with both means and both volatilities held at their sample values.
+
+```{r}
+#| label: fig-09-two-asset
+#| fig-cap: "Long-only combinations of `US_equity` and `US_government` at five correlations. Means and volatilities are those of the sample; only the correlation differs between the curves."
+#| code-fold: true
+#| code-summary: "Code for the figure"
+m1 <- moments$ret[moments$asset == pair[1]]
+m2 <- moments$ret[moments$asset == pair[2]]
+
+expand_grid(corr = c(-1, -0.5, rho, 0.5, 1), w = seq(0, 1, by = 0.005)) |>
+  mutate(ret   = w * m1 + (1 - w) * m2,
+         vol   = sqrt(pmax(0, w^2 * s1^2 + (1 - w)^2 * s2^2 + 2 * w * (1 - w) * corr * s1 * s2)),
+         curve = fct_reorder(if_else(corr == rho, sprintf("%.2f (sample)", corr),
+                                     sprintf("%.1f", corr)), corr)) |>
+  ggplot(aes(vol, ret, colour = curve)) +
+  geom_path(linewidth = 0.7) +
+  scale_colour_tidyaa(name = "correlation") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  theme(legend.title = element_text(size = 9)) +
+  labs(x = "annualized volatility", y = "annualized mean excess return")
+```
+
+At a correlation of one the combinations in @fig-09-two-asset lie on the
+straight line between the two assets, and the volatility of a mix is the weighted average of the two
+volatilities. Each lower correlation bends the curve further to the left. At
+the sample correlation of `r sprintf("%.2f", rho)` the leftmost point lies
+`r sprintf("%.1f%%", 100 * (1 - v2 / s2))` below the volatility of the
+government series, and at a correlation of minus one the two assets combine
+into a riskless position.
+
+::: {.callout-note collapse="true"}
+## Check: the two-asset formula against the matrix formula
+
+@eq-09-two-asset is the two-asset case of the matrix expression that the next
+step derives for any number of assets, so the two have to return the same
+weight.
+
+```{r}
+#| label: two-asset-check
+S2        <- cov(Re[, pair]) * 12
+by_matrix <- solve(S2, c(1, 1)) / sum(solve(S2, c(1, 1)))
+by_hand   <- (S2[2, 2] - S2[1, 2]) / (S2[1, 1] + S2[2, 2] - 2 * S2[1, 2])
+stopifnot(all.equal(by_hand, by_matrix[[1]]))
+round(c(by_hand = by_hand, by_matrix = by_matrix[[1]]), 6)
+```
+:::
+
+## The Minimum-Variance Portfolio {#sec-09-mean-variance-minimum-variance}
+
+With $N$ assets the question has the same structure. An investor who cares
+about mean and variance only wants, for each level of expected return
+$\bar{\mu}$, the portfolio that attains it with the least variance,
+
+$$
+\min_{\boldsymbol{w}} \; \boldsymbol{w}'\boldsymbol{\Sigma}\boldsymbol{w}
+\quad \text{subject to} \quad
+\boldsymbol{w}'\boldsymbol{\iota} = 1,
+\quad
+\boldsymbol{w}'\boldsymbol{\mu} = \bar{\mu},
+$$ {#eq-09-problem}
+
+where $\boldsymbol{\iota}$ is a vector of ones, so that the first constraint
+requires full investment. This step solves the problem at its simplest point,
+without the constraint on the return. The next step adds that constraint back.
+
+Without the return constraint, the solution of @eq-09-problem is the
+**minimum-variance portfolio**, and its weights have the closed form
+
+$$
+\boldsymbol{w}_{\text{mv}}
+= \frac{\boldsymbol{\Sigma}^{-1}\boldsymbol{\iota}}
+       {\boldsymbol{\iota}'\boldsymbol{\Sigma}^{-1}\boldsymbol{\iota}},
+$$ {#eq-09-gmv}
+
+which @sec-91-proofs derives. The vector $\boldsymbol{\mu}$ does not appear in
+it. The minimum-variance portfolio is the only portfolio of this chapter that
+needs no estimate of expected returns, a property that matters once we ask how
+firmly a sample determines each portfolio.
+
+@eq-09-gmv can be evaluated directly from the sample covariance matrix.
+
+```{r}
+#| label: closed-form
+w_closed <- solve(cov(Re), rep(1, ncol(Re)))
+w_closed <- w_closed / sum(w_closed)
+round(sort(w_closed)[1:3], 3)
+```
+
+The formula places no restriction on the sign of a weight, and on the sixteen
+series it sells `r sum(w_closed < 0)` of them short,
+`r paste0("\x60", names(which.min(w_closed)), "\x60")` most heavily at
+`r sprintf("%.0f%%", 100 * min(w_closed))` of the portfolio. Most mandates
+forbid short positions, and under the constraint
+$\boldsymbol{w} \geq \boldsymbol{0}$ the closed form no longer applies. The
+problem becomes a quadratic program, a
+quadratic objective under linear equality and inequality constraints. It has
+no analytic solution, but it is convex, and a convex program of this size is
+solved numerically to machine precision in milliseconds [@boyd2004]. Every
+portfolio from here on is the solution of such a program.
+
+`PortfolioAnalytics` separates the description of a problem from its solution.
+`portfolio.spec()` names the assets, `add.constraint()` and `add.objective()`
+attach the restrictions and the goal, and `optimize.portfolio()` passes the
+specification to a solver. We wrap the last call in a function that stops when
+no weights come back, and solve the long-only minimum-variance problem with
+the quadratic-programming solver behind `optimize_method = "ROI"`.
+
+```{r}
+#| label: spec
+base_spec <- portfolio.spec(assets = colnames(Re)) |>
+  add.constraint(type = "full_investment") |>      # weights sum to one
+  add.constraint(type = "long_only")               # no short positions
+min_var_spec <- base_spec |>
+  add.objective(type = "risk", name = "var")
+
+solve_checked <- function(R, spec, ...) {
+  w <- extractWeights(optimize.portfolio(R, spec, ...))
+  if (is.null(w) || anyNA(w)) stop("the solver returned no usable weights")
+  w[colnames(R)]
+}
+
+w_gmv <- solve_checked(Re, min_var_spec, optimize_method = "ROI")
+round(w_gmv[w_gmv > 0.005], 3)
+```
+
+::: {.callout-warning}
+## `optimize.portfolio()` can return without weights and without an error
+
+Four calls that look correct do not return the portfolio that was asked for.
+The default `optimize_method` is `"DEoptim"`, a random search that only
+approximates a quadratic program. A `CVXR` solver name that the package does
+not know returns an object with no weights. On the CRAN release an exact
+`full_investment` constraint can come back with `NA` weights. Under `CVXR`, a
+return target attached to an objective instead of a constraint is dropped.
+None of the four raises a condition, so we name the solver in every call and
+pass every solve through `solve_checked()`. @sec-93-package-notes demonstrates
+each case.
+
+```{r}
+#| label: solve-checked-demo
+tryCatch(solve_checked(Re, min_var_spec, optimize_method = c("CVXR", "CLARABEL")),
+         error = function(e) conditionMessage(e))
+```
+:::
+
+Three small functions report the annualized mean excess return, volatility and
+Sharpe ratio of any weight vector. They index the moments by the names of the
+weights, so that a vector in a different order cannot be paired with the wrong
+asset.
+
+```{r}
+#| label: portfolio-stats
+mu <- colMeans(Re)
+S  <- cov(Re)
+p_ret <- function(w) sum(w * mu[names(w)]) * 12
+p_vol <- function(w) sqrt(as.numeric(w %*% S[names(w), names(w)] %*% w) * 12)
+p_sr  <- function(w) p_ret(w) / p_vol(w)
+
+round(c(volatility = p_vol(w_gmv), mean_excess = p_ret(w_gmv), sharpe = p_sr(w_gmv)), 4)
+```
+
+```{r}
+#| label: gmv-claims
+#| include: false
+vols <- sort(setNames(moments$vol, moments$asset))
+stopifnot(names(which.max(w_gmv)) == names(vols)[1],        # the largest holding is the least volatile series
+          p_vol(w_gmv) < vols[[1]],                          # and the portfolio is below every single series
+          any(w_gmv[moments$asset[moments$dominated_by > 0]] > 0.005))   # it holds dominated series
+```
+
+The solution holds `r sum(w_gmv > 0.005)` of the sixteen series and puts
+`r sprintf("%.0f%%", 100 * max(w_gmv))` of the portfolio into
+`r paste0("\x60", names(which.max(w_gmv)), "\x60")`. Minimizing variance
+without short positions amounts to buying the least volatile asset and adding
+whatever lowers the total further, and the least volatile series has a
+volatility of `r sprintf("%.1f%%", 100 * vols[[1]])` against
+`r sprintf("%.1f%%", 100 * vols[[2]])` for the next one. The portfolio reaches a volatility of
+`r sprintf("%.2f%%", 100 * p_vol(w_gmv))`, and some of its smaller positions
+are series that @fig-09-mu-sigma marks as dominated.
+
+A portfolio this concentrated is often read as a sign of poorly estimated
+inputs. @green1992 show that the inference does not hold. When returns share a
+dominant common factor, mean-variance efficient portfolios carry extreme
+weights even if the inputs are exact. @clarke2011 derive the composition of
+the long-only minimum-variance portfolio and show that it holds few assets by
+construction. @sec-05-factor-models-implementation found such a factor behind
+the equity classes of this market.
+
+## The Tangency Portfolio and the Frontier {#sec-09-mean-variance-tangency}
+
+The minimum-variance portfolio solves @eq-09-problem at one point. Solving it
+for every attainable $\bar{\mu}$ gives the remaining solutions, and one of
+them has a special role once a riskless asset is available. This step computes
+that set and that portfolio.
+
+The set of solutions of @eq-09-problem is the minimum-variance frontier.
+Without a sign constraint it has a closed form due to @merton1972. With the
+scalars $A = \boldsymbol{\iota}'\boldsymbol{\Sigma}^{-1}\boldsymbol{\iota}$,
+$B = \boldsymbol{\iota}'\boldsymbol{\Sigma}^{-1}\boldsymbol{\mu}$ and
+$C = \boldsymbol{\mu}'\boldsymbol{\Sigma}^{-1}\boldsymbol{\mu}$, the lowest
+variance at expected return $\bar{\mu}$ is
+
+$$
+\sigma^2(\bar{\mu}) = \frac{A\bar{\mu}^2 - 2B\bar{\mu} + C}{AC - B^2},
+$$ {#eq-09-frontier}
+
+a hyperbola in the mean-volatility plane with the minimum-variance portfolio
+at its vertex. The branch above the vertex is the **efficient frontier**, the
+set of portfolios that no feasible portfolio dominates.
+
+@tobin1958 showed that a riskless asset separates the choice into two parts.
+Every investor holds the same portfolio of risky assets and differs only in
+the share of wealth held in it, the result that
+@sec-03-return-risk-and-the-investor-theory wrote out for quadratic utility.
+That common portfolio is the **tangency portfolio**. For returns in excess of
+the riskless rate its unconstrained weights are
+
+$$
+\boldsymbol{w}_{\text{tan}}
+= \frac{\boldsymbol{\Sigma}^{-1}\boldsymbol{\mu}}
+       {\boldsymbol{\iota}'\boldsymbol{\Sigma}^{-1}\boldsymbol{\mu}},
+$$ {#eq-09-tangency}
+
+and it has the highest ratio of mean excess return to volatility, the Sharpe
+ratio of @sharpe1966, among all portfolios. @sharpe1964 builds the equilibrium
+of the capital asset pricing model on this portfolio, and @roll1977 notes that
+a test of that model has to identify it first.
+
+Under the long-only constraint neither closed form applies, and we compute
+both objects. `create.EfficientFrontier()` solves the quadratic program on a
+grid of target returns, and `optimize.portfolio()` with `maxSR = TRUE` returns
+the long-only tangency portfolio.
+
+```{r}
+#| label: tangency
+ef_spec <- base_spec |>
+  add.objective(type = "return", name = "mean") |>
+  add.objective(type = "risk",   name = "StdDev")
+
+ef <- create.EfficientFrontier(Re, ef_spec, type = "mean-StdDev", n.portfolios = 200)
+# ef$frontier carries a class, and as.data.frame() would stack it into one column
+fr <- as.data.frame(unclass(ef$frontier)) |>
+  mutate(vol = StdDev * sqrt(12), ret = mean * 12, sharpe = ret / vol)
+
+w_tan <- solve_checked(Re, ef_spec, optimize_method = "ROI", maxSR = TRUE)
+stopifnot(abs(p_sr(w_tan) - max(fr$sharpe)) < 1e-3)      # the frontier agrees
+round(w_tan[w_tan > 0.005], 3)
+```
+
+::: {.callout-warning}
+## A mean and a volatility objective do not ask for the tangency portfolio
+
+With the two objectives of `ef_spec`, `optimize.portfolio()` maximizes
+quadratic utility at `risk_aversion = 1` unless `maxSR = TRUE` is passed. The
+argument defaults to `FALSE`, and the call returns a portfolio either way. On
+the CRAN release, `maxSR = TRUE` also has to be typed as a literal in the call
+and ignores a mean supplied through `momentFUN`; the build this book pins
+repairs both (@sec-93-package-notes). The assertion above, which compares the
+result with the best Sharpe ratio on the frontier, is the check to keep.
+
+```{r}
+#| label: maxsr-default
+w_default <- solve_checked(Re, ef_spec, optimize_method = "ROI")
+round(c(sharpe_default = p_sr(w_default), sharpe_maxSR = p_sr(w_tan)), 3)
+```
+:::
+
+To place these portfolios we add what an investor might hold instead. The
+chunk below builds an equally weighted portfolio, a mix of 60 percent equity
+and 40 percent government classes, and the portfolios that maximize the
+quadratic utility of @sec-03-return-risk-and-the-investor-theory at four
+levels of risk aversion $\gamma$. All points go into one data frame, one row
+per plotted object.
+
+```{r}
+#| label: frontier-points
+n      <- ncol(Re)
+is_eq  <- str_ends(colnames(Re), "_equity")
+is_gov <- str_ends(colnames(Re), "_government")
+w_eq   <- setNames(rep(1 / n, n), colnames(Re))
+w_6040 <- setNames(0.6 * is_eq / sum(is_eq) + 0.4 * is_gov / sum(is_gov), colnames(Re))
+
+gammas <- c(2, 4, 10, 30)
+w_qu <- map(gammas, \(g) solve_checked(Re, base_spec |>
+    add.objective(type = "return", name = "mean") |>
+    add.objective(type = "risk", name = "var", risk_aversion = g / 2),   # gamma / 2, chapter 3
+  optimize_method = "ROI")) |>
+  set_names(paste("γ =", gammas))
+
+point <- function(w, label, kind) tibble(label = label, vol = p_vol(w), ret = p_ret(w), kind = kind)
+pts <- bind_rows(
+  transmute(moments, label = asset, vol, ret, kind = "asset"),
+  point(w_gmv,  "minimum variance", "anchor"),
+  point(w_tan,  "tangency",         "anchor"),
+  point(w_eq,   "equal weight",     "reference"),
+  point(w_6040, "60/40",            "reference"),
+  list_rbind(imap(w_qu, \(w, label) point(w, label, "quadratic utility")))
+)
+filter(pts, kind != "asset")
+```
+
+@fig-09-frontier draws the frontier, these points, and the capital allocation
+line. The line contains every mix of the tangency portfolio and the bill, and
+in excess returns it is the ray from the origin with the Sharpe ratio of the
+tangency portfolio as its slope.
+
+```{r}
+#| label: fig-09-frontier
+#| fig-cap: "The long-only efficient frontier of the sixteen series (solid) and the capital allocation line (dashed). Circles are the minimum-variance and the tangency portfolio, squares the two reference portfolios, diamonds the quadratic-utility optima, and gray points the single series."
+#| code-fold: true
+#| code-summary: "Code for the figure"
+#| fig-asp: 0.7
+marks  <- filter(pts, kind != "asset")
+side   <- c(UK_equity = "left", CH_credit = "left", UK_government = "left", EU_government = "below")
+single <- filter(pts, kind == "asset") |> mutate(side = coalesce(unname(side[label]), "right"))
+ggplot(mapping = aes(vol, ret)) +
+  geom_abline(slope = p_sr(w_tan), intercept = 0, linetype = "22",
+              colour = tidyaa_colors[["ink_soft"]]) +
+  geom_path(data = fr, colour = tidyaa_colors[["ink"]], linewidth = 0.8) +
+  geom_point(data = single, colour = tidyaa_colors[["ink_soft"]], size = 1.5) +
+  geom_text(data = single, aes(label = label, hjust = c(right = -0.14, left = 1.14, below = 0.5)[side],
+                               vjust = c(right = 0.5, left = 0.5, below = 1.9)[side]),
+            size = 2, colour = tidyaa_colors[["ink_soft"]]) +
+  geom_point(data = marks, aes(shape = kind, fill = kind), size = 3, colour = tidyaa_colors[["ink"]]) +
+  geom_text(data = marks, aes(label = label), size = 2.5, hjust = -0.16, vjust = 1.5) +
+  scale_shape_manual(values = c(anchor = 21, reference = 22, `quadratic utility` = 23), guide = "none") +
+  scale_fill_manual(values = c(anchor = tidyaa_colors[["blue_lit"]], reference = tidyaa_colors[["good"]],
+                               `quadratic utility` = tidyaa_colors[["caution"]]), guide = "none") +
+  scale_x_continuous(labels = scales::percent, limits = c(0, NA),
+                     expand = expansion(mult = c(0, 0.22))) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  labs(x = "annualized volatility", y = "annualized mean excess return")
+```
+
+```{r}
+#| label: frontier-claims
+#| include: false
+top         <- names(which.max(mu))
+on_frontier <- function(v) approx(fr$vol, fr$ret, v, rule = 2)$y    # frontier mean at volatility v
+stopifnot(
+  names(which.max(w_tan)) == "US_government",
+  all(names(sort(w_tan, decreasing = TRUE))[2:3] %in% colnames(Re)[is_eq]),
+  p_sr(w_tan) > p_sr(w_gmv), p_sr(w_gmv) > p_sr(w_6040), p_sr(w_6040) > p_sr(w_eq),
+  on_frontier(p_vol(w_eq)) > p_ret(w_eq), on_frontier(p_vol(w_6040)) > p_ret(w_6040),
+  all((moments$ret < map_dbl(moments$vol, on_frontier))[moments$asset != top]),   # every other series below it
+  fr[nrow(fr), paste0("w.", top)] > 0.999,                          # the right end is one series
+  all(map_dbl(w_qu, \(w) abs(on_frontier(p_vol(w)) - p_ret(w))) < 5e-4),   # optima lie on the frontier
+  all(diff(map_dbl(w_qu, p_vol)) < 0)                               # and move left as gamma rises
+)
+```
+
+The tangency portfolio holds
+`r sprintf("%.0f%%", 100 * w_tan[["US_government"]])` in `US_government` and
+most of the remainder in two equity classes. Its Sharpe ratio of
+`r sprintf("%.2f", p_sr(w_tan))` compares with
+`r sprintf("%.2f", p_sr(w_gmv))` for the minimum-variance portfolio,
+`r sprintf("%.2f", p_sr(w_6040))` for the equity-bond mix and
+`r sprintf("%.2f", p_sr(w_eq))` for equal weights. It is the highest in this
+sample by construction, since the weights were chosen to maximize it on the
+same data.
+
+@fig-09-frontier shows the frontier as the upper left boundary of what a
+long-only investor can reach. It ends on the right in
+`r paste0("\x60", top, "\x60")`, the series with the highest mean, because
+the highest return attainable under a budget and a sign constraint is that of
+a single asset. Both reference portfolios and every other single series lie to
+the southeast of the frontier, so each is dominated by the frontier portfolio
+of the same volatility.
+
+The quadratic-utility optima lie on the frontier and move to the left as
+$\gamma$ rises. Each level of risk aversion selects one frontier portfolio,
+the correspondence that @sec-91-proofs-quadratic-utility proves, so an optimum
+plotted below the curve would reveal a misspecified objective. The capital
+allocation line starts at the origin because the returns are in excess of the
+bill, and it touches the frontier at the tangency portfolio. To the left of
+that point, a mix of the tangency portfolio and the bill dominates the
+frontier portfolio of the same volatility.
+
+## The Frontier Through Its Weights {#sec-09-mean-variance-weights}
+
+The mean-volatility plane shows where each frontier portfolio lies and hides
+what it holds. Every point of the frontier is a separate portfolio, so this
+step reshapes the weights of the `r nrow(fr)` frontier portfolios into long
+form and reads the frontier as a sequence of holdings.
+
+```{r}
+#| label: frontier-weights
+wts <- fr |>
+  dplyr::select(vol, starts_with("w.")) |>
+  pivot_longer(-vol, names_to = "series", names_prefix = "w[.]", values_to = "weight")
+
+peak <- wts |> summarize(peak = max(weight), .by = series) |> arrange(desc(peak))
+held <- filter(peak, peak > 0.005)
+held
+```
+
+@fig-09-ef-weights stacks the weights of the series in `held`, the ones that
+enter at least one frontier portfolio, against the volatility of the
+portfolio. The left edge is the minimum-variance portfolio and the right edge
+the portfolio of highest return.
+
+```{r}
+#| label: fig-09-ef-weights
+#| fig-cap: "Weights along the long-only efficient frontier. Each vertical slice is one frontier portfolio. The dashed lines mark the minimum-variance portfolio (left) and the tangency portfolio (right)."
+#| code-fold: true
+#| code-summary: "Code for the figure"
+#| fig-asp: 0.55
+stopifnot(nrow(held) <= 7L)                     # one color per series that is ever held
+wts |>
+  filter(series %in% held$series) |>
+  ggplot(aes(vol, weight, fill = series)) +
+  geom_area(colour = "white", linewidth = 0.1) +
+  geom_vline(xintercept = c(p_vol(w_gmv), p_vol(w_tan)), linetype = "22", linewidth = 0.4) +
+  scale_fill_tidyaa() +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  theme(legend.position = "right") +
+  labs(x = "annualized volatility of the frontier portfolio", y = "weight")
+```
+
+```{r}
+#| label: weights-claims
+#| include: false
+pk     <- setNames(peak$peak, peak$series)
+i_tan  <- which.max(fr$sharpe)
+skew   <- map_dbl(set_names(colnames(R)), \(a) as.numeric(PerformanceAnalytics::skewness(R[, a])))
+credit <- fr[["w.US_credit"]]
+last_held <- function(a) max(fr$vol[fr[[paste0("w.", a)]] > 0.005])
+stopifnot(
+  setequal(peak$series[1:3], c(top, "US_government", "US_equity")),   # three series carry the frontier
+  last_held("US_government") < last_held("US_equity"),
+  names(which.min(skew)) == "US_credit",
+  all(credit[seq_len(i_tan)] <= w_tan[["US_credit"]] + 1e-3),         # it enters at the tangency
+  w_tan[["US_credit"]] < 0.01, pk[["US_credit"]] > 0.1
+)
+```
+
+Three series carry the frontier in @fig-09-ef-weights. `US_government` fills
+most of the left end
+and has left the portfolio at a volatility of
+`r sprintf("%.1f%%", 100 * last_held("US_government"))`. `US_equity` takes its
+place and reaches `r sprintf("%.0f%%", 100 * pk[["US_equity"]])` in the
+middle. `r paste0("\x60", top, "\x60")` then replaces everything else, and the
+last portfolio holds this series alone. Of the sixteen series,
+`r nrow(peak) - nrow(held)` enter no frontier portfolio at any level of risk.
+
+`US_credit` enters at the tangency portfolio and reaches
+`r sprintf("%.0f%%", 100 * pk[["US_credit"]])` to its right. Its skewness of
+`r sprintf("%.2f", skew[["US_credit"]])` is the most negative of the sixteen
+series. The frontier holds it for its mean and its covariances, and a problem
+in two moments has no term that counts the asymmetry against it.
+
+## Estimation Error at the Two Ends of the Frontier {#sec-09-mean-variance-stability}
+
+Every portfolio so far is a function of the sample moments, and a different
+sample would have produced different moments. This step measures how far the
+minimum-variance and the tangency portfolio move when the sample changes. It
+is a first measurement of estimation error, which
+@sec-08-estimation-error-theory treats in full.
+
+The two ends of the frontier use the sample differently. @eq-09-gmv contains
+only $\boldsymbol{\Sigma}$, whereas @eq-09-tangency and every portfolio to the
+right of the vertex also contain $\boldsymbol{\mu}$, and
+@sec-04-descriptive-analysis-theory showed that a sample estimates a mean far
+less precisely than a variance [@merton1980]. @jobson1980 find the weights of
+the tangency portfolio poorly estimated in samples of realistic length, and
+@best1991 show that a small change in one mean can move every weight.
+@chopra1993 put the cost of an error in the means at about ten times that of
+an equal error in the variances, and @michaud1989 concludes that an optimizer
+maximizes estimation error.
+
+We measure the effect by resampling. A block bootstrap draws the months of the
+sample with replacement in blocks of twelve, which preserves the serial
+dependence within a year [@kuensch1989; @politis1994]. On each resampled
+history we solve for both portfolios again and record the turnover from the
+full-sample portfolio, half the sum of the absolute differences in weights.
+This is the share of the portfolio that would have to be traded to move from
+one to the other.
+
+```{r}
+#| label: bootstrap
+set.seed(1602)
+block_index <- function(n, block = 12L) {
+  starts <- sample.int(n - block + 1L, ceiling(n / block), replace = TRUE)
+  as.vector(outer(0:(block - 1L), starts, "+"))[seq_len(n)]
+}
+turnover <- function(w, w_full) sum(abs(w[names(w_full)] - w_full)) / 2
+
+boot <- map(1:200, function(b) {
+  Rb <- xts::xts(zoo::coredata(Re)[block_index(nrow(Re)), ], order.by = zoo::index(Re))
+  tibble(draw = b,
+         `minimum variance` = turnover(solve_checked(Rb, min_var_spec, optimize_method = "ROI"), w_gmv),
+         tangency = turnover(solve_checked(Rb, ef_spec, optimize_method = "ROI", maxSR = TRUE), w_tan))
+}) |>
+  list_rbind() |>
+  pivot_longer(-draw, names_to = "portfolio", values_to = "turnover")
+
+bs <- boot |> summarize(mean = mean(turnover), p95 = quantile(turnover, 0.95),
+                        max = max(turnover), .by = portfolio)
+bs
+```
+
+@fig-09-bootstrap shows the distribution of that turnover over the
+`r max(boot$draw)` resampled histories, separately for the two portfolios.
+
+```{r}
+#| label: fig-09-bootstrap
+#| fig-cap: "Turnover between the portfolio estimated on a resampled history and the portfolio estimated on the full sample, over the block-bootstrap histories."
+#| code-fold: true
+#| code-summary: "Code for the figure"
+#| fig-asp: 0.55
+ggplot(boot, aes(turnover, fill = portfolio)) +
+  geom_histogram(binwidth = 0.025, boundary = 0, colour = "white", linewidth = 0.2) +
+  facet_wrap(vars(portfolio), ncol = 1) +
+  scale_fill_tidyaa(guide = "none") +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "turnover from the full-sample portfolio", y = "resampled histories")
+```
+
+```{r}
+#| label: bootstrap-claims
+#| include: false
+b_mv  <- filter(bs, portfolio == "minimum variance")
+b_tan <- filter(bs, portfolio == "tangency")
+stopifnot(b_tan$mean > 2 * b_mv$mean, b_tan$p95 > b_mv$max)
+```
+
+In @fig-09-bootstrap the minimum-variance portfolio stays close to its
+full-sample weights. The average resampled history moves it by `r sprintf("%.0f%%", 100 * b_mv$mean)`
+of the portfolio, and no history moves it by more than
+`r sprintf("%.0f%%", 100 * b_mv$max)`. The tangency portfolio moves
+`r sprintf("%.1f", b_tan$mean / b_mv$mean)` times as far on average, and in
+one history out of twenty by more than
+`r sprintf("%.0f%%", 100 * b_tan$p95)`.
+
+Only the sample differs between the histories, so both spreads are estimation
+error, and the wider spread of the tangency weights is the part that enters
+through the means. On these
+sixteen series the sample determines the minimum-variance end of the frontier
+and leaves the tangency end open. Holding less of the tangency portfolio does
+not repair this, because the uncertainty concerns the composition of the
+portfolio and scaling a position leaves its composition unchanged.
+
+## The Source of the Volatility Reduction {#sec-09-mean-variance-universe}
+
+The minimum-variance portfolio is the well-determined end of the frontier, so
+it matters what produces its low volatility. Two sources are possible. One is a
+low-volatility asset in the universe, the other the combination of imperfectly
+correlated assets. This step separates the two by solving the same problem on
+many universes.
+
+We start with two universes. The sixteen classes mix bonds, equities and a
+commodity index, and the five equity classes are one asset class in five
+markets. For each universe @tbl-09-universes reports the average correlation,
+the volatility of the minimum-variance portfolio, the volatility of its least
+volatile member, and the effective number of positions $1/\sum_i w_i^2$. The
+last is the reciprocal of the Herfindahl index of the weights; @choueifaty2008
+and @meucci2009 propose measures of diversification that also use the
+correlations.
+
+```{r}
+#| label: tbl-09-universes
+#| tbl-cap: "The long-only minimum-variance portfolio on two universes. Volatilities are annualized; the discount is the distance of the portfolio's volatility below that of its least volatile member."
+gmv_of <- function(X) {
+  w <- solve_checked(X, portfolio.spec(colnames(X)) |>
+         add.constraint("full_investment") |> add.constraint("long_only") |>
+         add.objective(type = "risk", name = "var"), optimize_method = "ROI")
+  C <- cor(X)
+  tibble(members = ncol(X), mean_cor = mean(C[upper.tri(C)]),
+         gmv_vol = sqrt(as.numeric(w %*% cov(X) %*% w) * 12),
+         min_vol = min(apply(X, 2, sd)) * sqrt(12),
+         positions = 1 / sum(w^2), discount = 1 - gmv_vol / min_vol)
+}
+
+two <- bind_rows(`16 classes` = gmv_of(Re), `5 equity classes` = gmv_of(Re[, is_eq]),
+                 .id = "universe")
+two |>
+  mutate(across(c(gmv_vol, min_vol, discount), \(x) sprintf("%.1f%%", 100 * x)),
+         mean_cor = sprintf("%.2f", mean_cor), positions = sprintf("%.1f", positions)) |>
+  knitr::kable(align = "lrrrrrr",
+               col.names = c("universe", "series", "average correlation",
+                             "minimum-variance volatility", "lowest single volatility",
+                             "effective positions", "discount"))
+```
+
+```{r}
+#| label: universe-claims
+#| include: false
+stopifnot(two$positions[2] > 2 * two$positions[1],          # equities spread the portfolio further
+          abs(two$discount[2] - two$discount[1]) < 0.05)    # for a discount of similar size
+```
+
+The equity universe spreads its portfolio over
+`r sprintf("%.1f", two$positions[2])` effective positions and the mixed
+universe over `r sprintf("%.1f", two$positions[1])`. The two discounts are
+nevertheless of similar size, `r sprintf("%.0f%%", 100 * two$discount[2])`
+and `r sprintf("%.0f%%", 100 * two$discount[1])`. Spreading the portfolio
+over more positions did not buy a larger reduction in volatility.
+
+Two universes cannot separate the two sources, so we draw 40 random subsets
+of each size from three to fifteen series and repeat the computation.
+@fig-09-universes plots the volatility of each minimum-variance portfolio
+against the volatility of its least volatile member.
+
+```{r}
+#| label: subuniverses
+set.seed(1602)
+subsets <- map(rep(3:15, each = 40), \(k) gmv_of(Re[, sort(sample.int(ncol(Re), k))])) |>
+  list_rbind()
+
+r2 <- function(f) summary(lm(f, data = subsets))$r.squared
+round(c(subsets          = nrow(subsets),
+        r2_least_vol     = r2(log(gmv_vol) ~ log(min_vol)),
+        r2_correlation   = r2(log(gmv_vol) ~ mean_cor),
+        median_discount  = median(subsets$discount)), 3)
+```
+
+```{r}
+#| label: fig-09-universes
+#| fig-cap: "Volatility of the long-only minimum-variance portfolio against the volatility of its least volatile member, for random subsets of the sixteen series (points, shaded by the average correlation within the subset) and the two universes of the table (labeled). The line marks equality."
+#| code-fold: true
+#| code-summary: "Code for the figure"
+ggplot(subsets, aes(min_vol, gmv_vol)) +
+  geom_abline(slope = 1, intercept = 0, colour = tidyaa_colors[["ink_soft"]], linetype = "22") +
+  geom_point(aes(colour = mean_cor), size = 1.3, alpha = 0.8) +
+  geom_point(data = two, shape = 21, size = 3.2, fill = tidyaa_colors[["caution"]]) +
+  geom_text(data = two, aes(label = universe), size = 2.6, hjust = -0.18) +
+  scale_colour_gradient(low = tidyaa_colors[["blue_lit"]], high = tidyaa_colors[["ink"]],
+                        name = "average correlation") +
+  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0.03, 0.16))) +
+  scale_y_continuous(labels = scales::percent) +
+  theme(legend.title = element_text(size = 9)) +
+  labs(x = "volatility of the least volatile member", y = "volatility of the minimum-variance portfolio")
+```
+
+```{r}
+#| label: subset-claims
+#| include: false
+stopifnot(all(subsets$discount > 0),                           # every point below the line
+          r2(log(gmv_vol) ~ log(min_vol)) > 0.9,
+          r2(log(gmv_vol) ~ mean_cor) < 0.2)
+```
+
+Every point of @fig-09-universes lies below the line, since a
+minimum-variance portfolio can always hold its least volatile member alone. The distance to the line is what the
+combination of assets contributes. The median subset lands
+`r sprintf("%.0f%%", 100 * median(subsets$discount))` below its least
+volatile member, and the discounts range from
+`r sprintf("%.0f%%", 100 * min(subsets$discount))` to
+`r sprintf("%.0f%%", 100 * max(subsets$discount))`.
+
+The level itself comes from the least volatile member. Its volatility explains
+`r sprintf("%.0f%%", 100 * r2(log(gmv_vol) ~ log(min_vol)))` of the variation
+in the minimum-variance volatility across the subsets, and the average
+correlation within a subset explains
+`r sprintf("%.0f%%", 100 * r2(log(gmv_vol) ~ mean_cor))`. The low volatility
+of a minimum-variance portfolio is therefore mainly a property of its
+universe, to which the combination of assets adds a discount.
+
+The two measurements together give the claim of this chapter. On these
+sixteen series the mean-variance frontier is well determined only at its
+minimum-variance end, and what that end delivers is set mostly by which assets
+are eligible, less by the weights chosen among them.
+
+## The Limits of a Full-Sample Frontier {#sec-09-mean-variance-limits}
+
+All results of this chapter use the `r nrow(Re)` months of the sample at once.
+The bootstrap shows why that is a limitation. The weights of the tangency
+portfolio depend on the sample, and its Sharpe ratio was measured on the same
+months that selected the weights. A test that an investor could have run
+estimates a portfolio on the months already observed and scores it on the
+months that follow. @demiguel2009 apply such a test to fourteen rules on seven
+datasets and find no mean-based rule that consistently outperforms equal
+weights, and @jagannathan2003 find that long-only minimum-variance portfolios
+hold up well. @sec-25-backtesting-theory builds this test and applies it to
+the minimum-variance portfolio, the tangency portfolio and equal weights.
+
+The chapter also held fixed several choices that later chapters vary. Its only
+constraints were full investment and no short sales, and
+@sec-12-constraints-theory adds the limits of a mandate. Its only measure of
+risk was variance, where @sec-10-risk-measures-theory and
+@sec-11-higher-moments-theory use tail measures and higher moments. Its inputs
+were sample moments, which @sec-06-expected-returns-theory and
+@sec-07-covariance-matrix-theory replace with better estimates and
+@sec-28-robustness-theory with sets of plausible values. Its solver was a
+quadratic-programming solver throughout, and @sec-13-solvers-theory compares
+the alternatives.
+
+## Key Takeaways {.unnumbered}
+
+- The variance of a portfolio contains the covariances between its assets, so
+  a portfolio can have a lower volatility than each of its assets, and the gain
+  grows as the correlation falls.
+- The minimum-variance portfolio depends on the covariance matrix alone. Under
+  a long-only constraint it is the solution of a quadratic program, and on the
+  sixteen classes it puts `r sprintf("%.0f%%", 100 * max(w_gmv))` into the
+  least volatile series.
+- With a riskless asset every investor holds the tangency portfolio, the
+  portfolio with the highest Sharpe ratio. `PortfolioAnalytics` returns it only
+  with `maxSR = TRUE`, and every solve has to be checked for weights.
+- A sample determines the minimum-variance portfolio far more firmly than the
+  tangency portfolio, whose weights depend on estimated means and move about
+  `r sprintf("%.0f", b_tan$mean / b_mv$mean)` times as far under resampling.
+- The volatility of a minimum-variance portfolio is set mainly by the least
+  volatile asset in its universe. Which assets are eligible matters more than
+  how they are weighted.
+
+## Exercises {.unnumbered}
+
+1. Add the five series of `sim_money_market_monthly` to the universe and
+   solve for the minimum-variance and the tangency portfolio again. Describe
+   what a near-cash series does to each portfolio, and explain why the book
+   keeps these series out of the risky universe.
+2. Replace the `long_only` constraint by a `box` constraint with bounds of
+   minus one and one, and trace the frontier again. Compare the lowest
+   attainable volatility and the highest Sharpe ratio with their long-only
+   values, and state what the long-only constraint costs at each end of the
+   frontier.
+3. Compute the long-only frontier of the five equity classes and add it to the
+   plot of @fig-09-frontier. State at which end the two frontiers differ, and
+   relate the answer to @fig-09-universes.

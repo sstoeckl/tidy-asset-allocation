@@ -71,6 +71,37 @@ Factor Investing*, papers included.
       volatility out of sample and never the equal-risk portfolio it
       computes.
 
+### Found while building the pilot of the step form, 2026-11-16
+
+Chapters 9 and 14 were rebuilt beside their present versions (`pilot/`), and
+rebuilding the code turned up four defects of the present chapters. None is
+fixed in `chapters/`; they wait for the decision on the pilot, because the
+rebuilt chapters already carry the repair.
+
+- [ ] **Chapter 9: the frontier figures mix two return bases.**
+      `frontier-points` plots the single series at total-return means
+      (`apply(R, 2, mean) * 12`) against a frontier and portfolios computed
+      from excess returns, so every gray point in `fig-09-frontier`,
+      `fig-09-ladder` and `fig-09-two-frontiers` sits the mean bill rate
+      (2.2 percentage points) too high. The pilot uses arithmetic means of
+      excess returns throughout and asserts that no series lies above the
+      frontier.
+- [ ] **Chapter 14: the fixed point `erc()` fails on rolling windows.** It
+      converges on the full sample; on the 252 sixty-month windows of the
+      register it does not converge in about 200 and returns negative
+      weights in most of them, without a message. The pilot solves Spinu's
+      program by coordinate descent, which converges in every window.
+- [ ] **Chapter 14: `max_prisk` does not "deliver".** With the 15% cap the
+      search returns equal weights, whose largest risk share is 11.7%, so the
+      cap held because the starting point already met it; a 10% cap comes
+      back violated. The subsection "What the machinery does do" and
+      takeaway 6 rest on this.
+- [ ] **Chapter 14 and the trap table: `ROI` and `CVXR` return the
+      minimum-variance portfolio for a `risk_budget` objective**, without a
+      message. The trap table in `CLAUDE.md` says "risk budgeting has no
+      convex solver at all"; the behavior is quieter than that. Worth an
+      upstream issue.
+
 ## Done
 
 ### Found by the slide-deck agents, 2026-11-11

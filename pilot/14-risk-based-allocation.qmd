@@ -1,0 +1,843 @@
+---
+title: "Risk-Based Allocation"
+metadata:
+  pagetitle: "Risk-Based Allocation"
+  description-meta: "Risk contributions, risk budgets and the family of risk-based portfolio rules in R, each tied back to the minimum-variance portfolio."
+metadata-files:
+  - _pilot.yml
+---
+
+```{r}
+#| label: setup
+#| include: false
+source("R/_common.R")
+library(tidypm)
+library(knitr)
+stopifnot(grepl("Tidy_Asset_Allocation", .libPaths()[1], fixed = TRUE), isTRUE(tidyaa_pa_patched()))
+pct <- function(x, digits = 1) sprintf(paste0("%.", digits, "f%%"), 100 * x)
+```
+
+This chapter asks how a portfolio can be built from estimates of risk alone,
+without a forecast of expected returns. @qian2006 showed that the volatility of
+a portfolio splits exactly into one contribution per position, and
+@maillard2010 turned that decomposition into a portfolio rule under which every
+position contributes the same amount of risk. Rules of this kind are called
+risk-based. They take the covariance matrix as their only input and leave out
+expected returns, whose estimation error @sec-08-estimation-error-application
+found most costly.
+
+The minimum-variance portfolio of @sec-09-mean-variance-theory is the oldest
+member of the family [@haugen1991; @clarke2011], and equal weighting, which
+estimates nothing, is its limiting case [@demiguel2009]. Between them stand
+inverse volatility, equal risk contribution, minimum correlation, maximum
+diversification and hierarchical risk parity. We build each rule on the sixteen
+class series and state the beliefs about expected returns under which it would
+be the tangency portfolio.
+
+All of these rules serve **strategic allocation** in the sense of
+@sec-03-return-risk-and-the-investor-theory, because they set a long-run policy
+from unconditional estimates. After the chapter we can decompose the risk of a
+portfolio by position, compute the portfolio that meets a risk budget, build
+the five rules, and add them to the out-of-sample register of
+@sec-25-backtesting-application.
+
+The chapter uses the packages below and calls `quadprog` through its namespace.
+The data are the sixteen risky class series of
+@sec-02-notation-and-data-simulated-market, in excess of the Treasury bill.
+
+```{r}
+#| label: packages
+library(tidyverse)
+library(PortfolioAnalytics)
+library(tidypm)
+```
+
+```{r}
+#| label: data
+R  <- as_xts_pm(sim_class_returns_monthly, date, class, return)
+Re <- R - sim_riskfree_monthly$return
+```
+
+## Capital Shares and Risk Shares {#sec-14-risk-based-allocation-shares}
+
+A portfolio is usually described by its weights, the share of capital in each
+position. This section measures the share of risk in each position for two
+portfolios from earlier chapters, before any rule tries to bring the two
+descriptions together.
+
+Portfolio volatility
+$\sigma(\boldsymbol{w}) = \sqrt{\boldsymbol{w}'\boldsymbol{\Sigma}\boldsymbol{w}}$
+is homogeneous of degree one in the weights, and by Euler's theorem it splits
+into one term per position,
+
+$$
+\sigma(\boldsymbol{w}) = \sum_{i=1}^{N} \mathrm{RC}_i,
+\qquad
+\mathrm{RC}_i = w_i \frac{\partial \sigma}{\partial w_i}
+= \frac{w_i\,(\boldsymbol{\Sigma}\boldsymbol{w})_i}{\sigma(\boldsymbol{w})},
+$$ {#eq-14-euler}
+
+where $(\boldsymbol{\Sigma}\boldsymbol{w})_i / \sigma(\boldsymbol{w})$ is the
+marginal risk of position $i$ and $\mathrm{RC}_i$ its risk contribution.
+
+@qian2006 stresses that the split is exact, because the contributions sum to
+the volatility of the portfolio by construction. Dividing them by
+$\sigma(\boldsymbol{w})$ gives the risk shares $s_i$, which sum to one. The
+function `risk_share()` computes them for equal weights and for the long-only
+minimum-variance portfolio of @sec-09-mean-variance-implementation, and
+@fig-14-shares plots both kinds of share for every series.
+
+```{r}
+#| label: risk-share
+S   <- stats::cov(Re)
+N   <- ncol(Re)
+vol <- sqrt(diag(S))
+
+risk_share <- function(w, S) {
+  rc <- w * as.numeric(S %*% w)                 # w_i (Sigma w)_i
+  rc / sum(rc)
+}
+p_vol <- function(w) sqrt(as.numeric(w %*% S %*% w) * 12)   # annualized volatility
+
+w_eq <- setNames(rep(1 / N, N), colnames(Re))
+
+mv_spec <- portfolio.spec(assets = colnames(Re)) |>
+  add.constraint(type = "full_investment") |>
+  add.constraint(type = "long_only") |>
+  add.objective(type = "risk", name = "var")
+w_mv <- extractWeights(optimize.portfolio(Re, mv_spec, optimize_method = "ROI"))[colnames(Re)]
+```
+
+```{r}
+#| label: fig-14-shares
+#| fig-cap: "Capital share and risk share of the sixteen class series under equal weights and under the long-only minimum-variance portfolio, ordered by volatility."
+#| fig-asp: 0.6
+#| code-fold: true
+shares <- tibble(
+  asset     = factor(rep(colnames(Re), 2), levels = names(sort(vol))),
+  portfolio = rep(c("equal weight", "minimum variance"), each = N),
+  capital   = c(w_eq, w_mv),
+  risk      = c(risk_share(w_eq, S), risk_share(w_mv, S)))
+
+shares |>
+  pivot_longer(c(capital, risk), names_to = "share") |>
+  ggplot(aes(value, asset)) +
+  geom_point(aes(colour = share, shape = share), size = 2.6) +
+  facet_wrap(~ portfolio, scales = "free_x") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_shape_manual(values = c(capital = 16, risk = 1)) +
+  scale_colour_tidyaa() +
+  labs(x = "share of the portfolio", y = NULL)
+```
+
+```{r}
+#| label: shares-facts
+#| include: false
+s_eq <- risk_share(w_eq, S)
+stopifnot(names(which.min(s_eq)) == "US_government", names(which.max(s_eq)) == "EU_equity",
+          max(abs(risk_share(w_mv, S) - w_mv)) < 1e-8)
+```
+
+The left panel of @fig-14-shares shows equal weights. Every series holds
+`r pct(1 / N, 2)` of the capital, and the risk shares run from
+`r pct(min(s_eq))` for `US_government` to `r pct(max(s_eq))` for `EU_equity`.
+
+The right panel shows the minimum-variance portfolio, in which capital share
+and risk share coincide for every series. The coincidence is the first-order
+condition of the problem. Minimizing variance under the budget constraint
+equalizes the marginal risk of all series that are held, so each risk
+contribution is proportional to its weight. The portfolio holds `r sum(w_mv > 1e-6)` series, and
+`US_government` has `r pct(max(w_mv), 0)` of the capital and of the risk.
+
+The two portfolios mark the ends of the family built in this chapter. Equal
+weighting equalizes the weights, and minimum variance equalizes the marginal
+risks. The rule of the next section equalizes their product, the risk
+contribution.
+
+## Risk Budgets and the Equal-Risk Portfolio {#sec-14-risk-based-allocation-budgets}
+
+A risk budget reverses the calculation of the last section. It fixes the risk
+shares and asks for the weights that produce them, as a mandate does when it
+limits the risk of an asset class instead of its capital.
+
+Let $b_i > 0$ with $\sum_i b_i = 1$ be the share of risk assigned to position
+$i$. The risk-budget portfolio is the long-only, fully invested portfolio with
+
+$$
+\mathrm{RC}_i = b_i\,\sigma(\boldsymbol{w}) \quad \text{for every } i.
+$$ {#eq-14-budget}
+
+The **equal risk contribution** portfolio is the case $b_i = 1/N$.
+@maillard2010 prove that it exists and is unique among long-only portfolios,
+and @roncalli2013 extends the result to any budget with positive entries. In
+terms of the weights it requires
+
+$$
+w_i\,(\boldsymbol{\Sigma}\boldsymbol{w})_i = w_j\,(\boldsymbol{\Sigma}\boldsymbol{w})_j
+\quad \text{for all } i, j.
+$$ {#eq-14-erc}
+
+The weights have no closed form, but the problem is convex. @spinu2013 shows
+that @eq-14-budget is the first-order condition of
+
+$$
+\min_{\boldsymbol{y} > \boldsymbol{0}} \;
+  \tfrac{1}{2}\,\boldsymbol{y}'\boldsymbol{\Sigma}\boldsymbol{y}
+  - \sum_{i=1}^{N} b_i \ln y_i ,
+$$ {#eq-14-spinu}
+
+where $\boldsymbol{y}$ is an unnormalized weight vector and the portfolio is
+$\boldsymbol{w} = \boldsymbol{y} / \boldsymbol{\iota}'\boldsymbol{y}$.
+
+The program can be minimized one coordinate at a time. With the other
+coordinates fixed, the first-order condition in $y_i$ is the quadratic
+$\Sigma_{ii}\,y_i^2 + c_i\,y_i - b_i = 0$ with
+$c_i = \sum_{j \neq i}\Sigma_{ij}\,y_j$, and its positive root is the new value
+of $y_i$. @griveaubillion2013 show that cycling through the coordinates
+converges to the solution. The function `risk_budget()` implements the cycle,
+and the chunk prints the five largest weights of the equal-risk portfolio.
+
+```{r}
+#| label: risk-budget
+risk_budget <- function(S, b = rep(1 / ncol(S), ncol(S)), tol = 1e-12) {
+  y <- b / sqrt(diag(S))                        # start at inverse volatility
+  repeat {
+    y_old <- y
+    for (i in seq_along(y)) {
+      c_i  <- sum(S[i, -i] * y[-i])
+      y[i] <- (sqrt(c_i^2 + 4 * S[i, i] * b[i]) - c_i) / (2 * S[i, i])
+    }
+    if (max(abs(y / y_old - 1)) < tol) break
+  }
+  setNames(y / sum(y), colnames(S))
+}
+
+w_erc <- risk_budget(S)
+stopifnot(max(abs(risk_share(w_erc, S) - 1 / N)) < 1e-10)
+round(sort(w_erc, decreasing = TRUE)[1:5], 3)
+```
+
+The assertion confirms that every risk share equals one sixteenth.
+`US_government`, the least volatile series, receives the largest weight,
+`r pct(max(w_erc), 0)`.
+
+One special case of the equal-risk portfolio needs no iteration. If all
+pairwise correlations are equal, @eq-14-erc is solved by weights proportional
+to the inverse of the volatilities [@maillard2010],
+
+$$
+w_i = \frac{\sigma_i^{-1}}{\sum_{j=1}^{N}\sigma_j^{-1}},
+$$ {#eq-14-inverse-vol}
+
+where $\sigma_i$ is the volatility of series $i$.
+
+This is the inverse-volatility rule that @sec-08-estimation-error-theory used
+as a benchmark with one estimated moment per asset. `PortfolioAnalytics`
+exports it as `inverse.volatility.weight()`, which returns an optimization
+object. The chunk extracts the weights and prints the range of their risk
+shares.
+
+```{r}
+#| label: inverse-vol
+w_iv <- inverse.volatility.weight(Re, mv_spec)$weights[colnames(Re)]
+stopifnot(all.equal(w_iv, (1 / vol) / sum(1 / vol)))
+round(range(risk_share(w_iv, S)), 3)
+```
+
+With unequal correlations the rule is an approximation. Its risk shares range
+from `r pct(min(risk_share(w_iv, S)))` to `r pct(max(risk_share(w_iv, S)))`,
+against `r pct(min(s_eq))` to `r pct(max(s_eq))` under equal weights and
+`r pct(1 / N, 2)` throughout under equal risk, so the single division by
+volatility closes most of the distance.
+
+## Minimum Correlation and Maximum Diversification {#sec-14-risk-based-allocation-diversification}
+
+Equal risk and inverse volatility spread risk across positions. Two further
+rules aim at low correlation among the positions, and both are
+minimum-variance problems on a transformed covariance matrix.
+
+The **minimum-correlation** portfolio [@kremer2018] replaces the covariance
+matrix of the minimum-variance problem by the correlation matrix
+$\boldsymbol{C}$ and minimizes $\boldsymbol{w}'\boldsymbol{C}\boldsymbol{w}$.
+It is the minimum-variance portfolio of the series after each has been scaled
+to unit volatility, so it ignores how volatile a series is and uses only how
+the series move together.
+
+The **maximum-diversification** portfolio of
+@choueifaty2008 maximizes the diversification ratio, the weighted average of
+the volatilities divided by the volatility of the portfolio,
+
+$$
+\mathrm{DR}(\boldsymbol{w}) = \frac{\boldsymbol{w}'\boldsymbol{\sigma}}
+{\sqrt{\boldsymbol{w}'\boldsymbol{\Sigma}\boldsymbol{w}}},
+$$ {#eq-14-div-ratio}
+
+where $\boldsymbol{\sigma}$ is the vector of volatilities.
+
+The ratio is one for a single asset and rises when imperfectly correlated
+positions are combined. The substitution $y_i \propto w_i\sigma_i$ turns it
+into $1/\sqrt{\boldsymbol{y}'\boldsymbol{C}\boldsymbol{y}}$, so the maximizer
+is the minimum-correlation portfolio with every weight divided by the
+volatility of its series and rescaled to sum to one [@clarke2013]. Both rules
+therefore need the same quadratic program, which `min_quad()` solves with
+`quadprog`. Applied to $\boldsymbol{\Sigma}$ the helper has to reproduce the
+minimum-variance weights, which the chunk asserts before it prints four
+diversification ratios.
+
+```{r}
+#| label: min-corr-max-div
+min_quad <- function(A) {                       # min w'Aw, fully invested, long only
+  n <- ncol(A)
+  w <- quadprog::solve.QP(Dmat = 2 * A, dvec = rep(0, n), Amat = cbind(1, diag(n)),
+                          bvec = c(1, rep(0, n)), meq = 1)$solution
+  w <- pmax(w, 0)
+  setNames(w / sum(w), colnames(A))
+}
+stopifnot(max(abs(min_quad(S) - w_mv)) < 1e-8)
+
+min_corr <- function(S) min_quad(stats::cov2cor(S))
+max_div  <- function(S) {
+  y <- min_corr(S) / sqrt(diag(S))
+  y / sum(y)
+}
+w_mc <- min_corr(S)
+w_md <- max_div(S)
+
+div_ratio <- function(w) sum(w * vol) / sqrt(as.numeric(w %*% S %*% w))
+round(c(equal_weight = div_ratio(w_eq), min_variance = div_ratio(w_mv),
+        min_correlation = div_ratio(w_mc), max_diversification = div_ratio(w_md)), 2)
+```
+
+```{r}
+#| label: diversification-facts
+#| include: false
+held   <- function(w) names(w)[w > 0.001]
+C      <- stats::cov2cor(S)
+credit <- grep("_credit$", colnames(Re), value = TRUE)
+stopifnot(identical(held(w_mc), held(w_md)),
+          sum(diag(C[credit, sub("credit", "government", credit)]) > 0.8) == 4L,
+          max(sum(w_mc[credit]), sum(w_md[credit])) < 0.01)
+```
+
+The maximum-diversification portfolio reaches a ratio of
+`r sprintf("%.2f", div_ratio(w_md))`, against
+`r sprintf("%.2f", div_ratio(w_eq))` for equal weights and
+`r sprintf("%.2f", div_ratio(w_mv))` for minimum variance. Both new rules hold
+the same `r length(held(w_mc))` series and give less than one percent to the
+five credit series together. In four of the five currencies the credit series
+has a correlation above 0.8 with the government series and adds little to a
+portfolio that holds it.
+
+The two portfolios differ in the weight of `US_government`,
+`r pct(w_mc[["US_government"]], 0)` under minimum correlation and
+`r pct(w_md[["US_government"]], 0)` under maximum diversification, where the
+division by volatility moves weight to the least volatile series.
+
+## Hierarchical Risk Parity {#sec-14-risk-based-allocation-hrp}
+
+Minimum variance and the two programs of the last section depend on the
+inverse of an estimated matrix, which @sec-07-covariance-matrix-theory identified as
+the least stable part of the estimate. The hierarchical risk parity of
+@lopezdeprado2016 allocates risk without inverting anything.
+
+The method builds the portfolio in three stages. It first converts correlations into the
+distances $d_{ij} = \sqrt{(1 - \rho_{ij})/2}$ of @mantegna1999 and clusters
+the series on them. It then orders the series along the resulting tree, so
+that similar series are adjacent. In the last stage it allocates the budget by
+recursive bisection. The ordered list is cut in half, the budget is divided between the halves in
+inverse proportion to their variances, and each half is treated in the same
+way until single series remain. The variance of a half is measured at
+inverse-variance weights.
+
+@raffinot2018 studies how the choice of linkage changes the tree, and we
+follow @lopezdeprado2016 in using single linkage. The function `tree_order()`
+returns the order of the series along the tree, and `hrp()` carries out the
+bisection.
+
+```{r}
+#| label: hrp
+tree_order <- function(S) {
+  D <- sqrt((1 - stats::cov2cor(S)) / 2)        # correlation distance
+  colnames(S)[stats::hclust(stats::as.dist(D), method = "single")$order]
+}
+
+hrp <- function(S) {
+  half_var <- function(a) {                     # variance at inverse-variance weights
+    iv <- 1 / diag(S)[a]
+    iv <- iv / sum(iv)
+    as.numeric(iv %*% S[a, a, drop = FALSE] %*% iv)
+  }
+  ord  <- tree_order(S)
+  w    <- setNames(rep(1, length(ord)), ord)
+  todo <- list(ord)
+  while (length(todo) > 0) {
+    cl   <- todo[[1]]
+    todo <- todo[-1]
+    if (length(cl) < 2L) next
+    a     <- cl[seq_len(floor(length(cl) / 2))]
+    b     <- setdiff(cl, a)
+    alpha <- half_var(b) / (half_var(a) + half_var(b))
+    w[a]  <- w[a] * alpha
+    w[b]  <- w[b] * (1 - alpha)
+    todo  <- c(todo, list(a), list(b))
+  }
+  w[colnames(S)]                                # column order of S
+}
+
+w_hrp <- hrp(S)
+stopifnot(abs(sum(w_hrp) - 1) < 1e-12)
+round(w_hrp[tree_order(S)], 3)
+```
+
+```{r}
+#| label: hrp-facts
+#| include: false
+growth <- c(grep("_equity$", colnames(Re), value = TRUE), "GLOBAL_commodity")
+stopifnot(setequal(tree_order(S)[1:6], growth),
+          names(which.max(w_hrp)) == names(which.min(diag(S))))
+```
+
+The output lists the weights in the order of the tree, which separates the
+five equity series and the commodity series from the ten fixed-income series.
+The weights follow the variances of the series. `US_government`, which has
+the lowest variance, receives `r pct(max(w_hrp), 0)`, and the six series of
+the equity and commodity branch receive `r pct(sum(w_hrp[growth]), 0)`
+together. Every split uses inverse variances, so the correlations enter only
+through the order of the series, and for a diagonal covariance matrix the
+method returns the inverse-variance portfolio.
+
+## The Assumptions Behind Each Rule {#sec-14-risk-based-allocation-assumptions}
+
+None of the rules uses expected returns, yet each solves the mean-variance
+problem of @sec-09-mean-variance-theory for some set of beliefs. Stating those
+beliefs places the seven rules on one scale and ties each to the tangency
+portfolio.
+
+The tangency weights of @eq-09-tangency are proportional to
+$\boldsymbol{\Sigma}^{-1}\boldsymbol{\mu}$. A portfolio $\boldsymbol{w}$ is
+therefore the tangency portfolio when expected excess returns satisfy
+
+$$
+\boldsymbol{\mu} \propto \boldsymbol{\Sigma}\boldsymbol{w},
+$$ {#eq-14-implied}
+
+where $\boldsymbol{\Sigma}\boldsymbol{w}$ is the vector of marginal risks.
+
+This is the reverse optimization of @sec-06-expected-returns-theory, applied
+to a rule in place of the market portfolio. For minimum variance the marginal
+risks are equal, so @eq-14-implied asks for equal expected returns. For
+maximum diversification they are proportional to the volatilities, so it asks
+for equal Sharpe ratios [@choueifaty2008]. @tbl-14-assumptions states the
+condition for every rule of the chapter. The rows for equal risk and inverse
+volatility are due to @maillard2010.
+
+| Rule | Belief about expected returns | Restriction on the covariance matrix |
+|:---|:---|:---|
+| Minimum variance | equal expected returns | none |
+| Minimum correlation | equal expected returns | equal volatilities |
+| Hierarchical risk parity | equal expected returns | zero correlations |
+| Equal weight | equal expected returns | equal volatilities and equal correlations |
+| Maximum diversification | equal Sharpe ratios | none |
+| Equal risk contribution | equal Sharpe ratios | equal correlations |
+| Inverse volatility | equal Sharpe ratios | equal correlations |
+
+: Conditions under which each rule is the tangency portfolio. Each condition is sufficient. {#tbl-14-assumptions}
+
+::: {.callout-note collapse="true"}
+## Check: four rows of the table
+
+Each line imposes one restriction on the covariance matrix and compares a rule
+with the unconstrained tangency weights for the stated belief.
+
+```{r}
+#| label: assumption-check
+tangency <- function(S, mu) { w <- solve(S, mu); w / sum(w) }
+same     <- function(a, b) max(abs(a - b)) < 1e-8
+rho      <- mean(cor(Re)[upper.tri(S)])
+S_cc     <- S; S_cc[] <- (vol %o% vol) * (rho + diag(1 - rho, N))   # equal correlations
+S_d      <- S; S_d[]  <- diag(diag(S))                               # zero correlations
+
+stopifnot(
+  same(tangency(S_cc, vol), w_iv),              # inverse volatility
+  same(risk_budget(S_cc), w_iv),                # equal risk contribution
+  same(hrp(S_d), tangency(S_d, rep(1, N))),     # hierarchical risk parity
+  same(min_quad(mean(vol)^2 * cor(Re)), w_mc))  # minimum correlation
+```
+:::
+
+```{r}
+#| label: assumption-facts
+#| include: false
+sr <- colMeans(Re) / vol * sqrt(12)
+stopifnot(p_vol(w_mv) < p_vol(w_erc), p_vol(w_erc) < p_vol(w_eq))
+```
+
+Two beliefs about expected returns organize the table. The first four rules
+are optimal when expected returns are equal, and three of them are the
+minimum-variance portfolio for a restricted covariance matrix. The last three
+are optimal when Sharpe ratios are equal, and two of them are the
+maximum-diversification portfolio for a restricted correlation matrix. The
+family therefore has two unrestricted members, and every other rule is one of
+them with part of the covariance matrix assumed away.
+
+@maillard2010 add an ordering that holds for any covariance matrix. The
+volatility of the equal-risk portfolio lies between those of minimum variance
+and equal weighting. On the sixteen series the three annualized volatilities
+are `r pct(p_vol(w_mv))`,
+`r pct(p_vol(w_erc))` and `r pct(p_vol(w_eq))`.
+
+Neither belief holds on the modeled market. The full-sample Sharpe ratios
+range from `r sprintf("%.1f", min(sr))` to
+`r sprintf("%.1f", max(sr))`, and the pairwise correlations from
+`r sprintf("%.2f", min(C))` to `r sprintf("%.2f", max(C[upper.tri(C)]))`. Each
+rule is therefore optimal for beliefs that the sample does not support, and
+its case rests on what it avoids, an estimate of expected returns.
+
+## Risk Budgets in PortfolioAnalytics {#sec-14-risk-based-allocation-package}
+
+`PortfolioAnalytics` has an objective for risk budgets. In
+`add.objective(type = "risk_budget")` the argument `min_concentration = TRUE`
+asks for equal risk contributions, and `max_prisk` caps every risk share. The
+program of @eq-14-spinu is convex, so by the classification of
+@sec-13-solvers-theory a convex solver should handle it, and this section
+checks which solver does. We first score three known portfolios with
+`constrained_objective()`, which returns the value a solver would minimize.
+
+```{r}
+#| label: spec
+budget_spec <- portfolio.spec(assets = colnames(Re)) |>
+  add.constraint(type = "full_investment") |>
+  add.constraint(type = "long_only")
+erc_spec <- add.objective(budget_spec, type = "risk_budget", name = "StdDev",
+                          min_concentration = TRUE)
+cap_spec <- add.objective(budget_spec, type = "risk_budget", name = "StdDev",
+                          max_prisk = 0.10)
+
+score <- function(w, spec) {
+  constrained_objective(w = as.numeric(w), R = Re, portfolio = spec, normalize = FALSE)
+}
+round(c(equal_weight = score(w_eq, erc_spec), inverse_vol = score(w_iv, erc_spec),
+        equal_risk = score(w_erc, erc_spec)), 3)
+```
+
+The objective is zero at the equal-risk portfolio of `risk_budget()` and ranks
+inverse volatility ahead of equal weights, so the specification describes the
+right problem. We now hand it to three solvers, and a second specification
+with a 10% cap on every risk share to the search. @tbl-14-searches reports
+what each solver returned.
+
+```{r}
+#| label: searches
+attempt <- function(objective, spec, method, ...) {
+  set.seed(1602)
+  utils::capture.output(                        # the searches print their starting weights
+    opt <- suppressMessages(optimize.portfolio(Re, spec, optimize_method = method,
+                                               trace = FALSE, ...)))
+  w    <- extractWeights(opt)[colnames(Re)]
+  near <- function(v) max(abs(w - v)) < 1e-4
+  tibble(objective = objective, solver = method,
+         returned  = case_when(near(w_erc) ~ "the equal-risk portfolio",
+                               near(w_mv)  ~ "the minimum-variance portfolio",
+                               near(w_eq)  ~ "its starting weights",
+                               TRUE        ~ "another portfolio"),
+         largest   = max(risk_share(w, S)), value = score(w, spec))
+}
+
+searches <- bind_rows(
+  attempt("equal risk", erc_spec, "ROI"),
+  attempt("equal risk", erc_spec, "CVXR"),
+  attempt("equal risk", erc_spec, "DEoptim", search_size = 20000, traceDE = 0),
+  attempt("10% cap",    cap_spec, "DEoptim", search_size = 20000, traceDE = 0))
+```
+
+```{r}
+#| label: tbl-14-searches
+#| tbl-cap: "Four attempts to solve a risk-budget objective with `optimize.portfolio()`. An objective value of zero means that the objective is met."
+#| echo: false
+searches |>
+  mutate(largest = pct(largest), value = sprintf("%.2f", value)) |>
+  kable(align = "lllrr",
+        col.names = c("objective", "solver", "returned", "largest risk share", "objective value"))
+```
+
+```{r}
+#| label: searches-claims
+#| include: false
+stopifnot(searches$returned[searches$solver %in% c("ROI", "CVXR")] == "the minimum-variance portfolio",
+          searches$returned[searches$solver == "DEoptim"] == "its starting weights",
+          max(s_eq) > 0.10, score(w_iv, erc_spec) < score(w_eq, erc_spec))
+```
+
+No solver in @tbl-14-searches returns the equal-risk portfolio. `ROI` and
+`CVXR` return the minimum-variance portfolio, as if the objective had been
+`type = "risk"`, and print no message. `DEoptim` returns equal weights, the
+first member of its starting population, at an objective value of
+`r sprintf("%.2f", score(w_eq, erc_spec))`, although the inverse-volatility
+portfolio scores `r sprintf("%.2f", score(w_iv, erc_spec))`. The cap is not
+met either, because the largest risk share of equal weights is
+`r pct(max(s_eq))`. This is the case that @sec-13-solvers-application
+describes, a convex problem for which the package offers only a search.
+
+::: {.callout-warning}
+## A risk-budget objective is accepted and not solved
+
+`optimize.portfolio()` raises no error for a `risk_budget` objective. `ROI`
+and `CVXR` return the minimum-variance portfolio, and `DEoptim` returns its
+starting weights. Compute a risk-budget portfolio directly, as `risk_budget()`
+does, and assert its risk shares before using it. The record for the other
+searches is in @sec-93-package-notes.
+:::
+
+## The Seven Portfolios Side by Side {#sec-14-risk-based-allocation-family}
+
+The chapter now has seven portfolios built from the same covariance matrix.
+This section compares them on the full sample by their weights, their
+volatility and their concentration. The chunk collects the weight vectors, and
+@fig-14-weights shows them with the rules ordered from the highest portfolio
+volatility to the lowest.
+
+```{r}
+#| label: family
+rules <- list(`equal weight` = w_eq, `inverse volatility` = w_iv,
+              `equal risk contribution` = w_erc, `hierarchical risk parity` = w_hrp,
+              `minimum correlation` = w_mc, `maximum diversification` = w_md,
+              `minimum variance` = w_mv)
+stopifnot(all(map_lgl(rules, function(w) identical(names(w), colnames(Re)))))
+rules <- rules[order(-map_dbl(rules, p_vol))]
+```
+
+```{r}
+#| label: fig-14-weights
+#| fig-cap: "Weights of the seven risk-based portfolios on the full sample, in percent. Weights below two percent are not printed."
+#| fig-asp: 0.66
+#| code-fold: true
+family_w <- imap_dfr(rules, function(w, rule) tibble(rule = rule, asset = names(w), weight = w)) |>
+  mutate(rule  = factor(rule, levels = names(rules)),
+         asset = factor(asset, levels = names(sort(vol))),
+         label = ifelse(weight >= 0.02, round(100 * weight), ""))
+
+ggplot(family_w, aes(rule, asset, fill = weight)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = label), size = 2.8) +
+  scale_fill_gradient(low = "white", high = tidyaa_colors[["blue_lit"]]) +
+  scale_x_discrete(labels = function(x) str_wrap(x, 12)) +
+  labs(x = NULL, y = NULL) +
+  theme(legend.position = "none")
+```
+
+```{r}
+#| label: family-facts
+#| include: false
+n_held <- map_dbl(rules, function(w) sum(w > 0.001))
+all16  <- c("equal weight", "inverse volatility", "equal risk contribution")
+qps    <- c("minimum correlation", "maximum diversification", "minimum variance")
+us_gov <- map_dbl(rules, function(w) w[["US_government"]])
+stopifnot(all(n_held[c(all16, "hierarchical risk parity")] == 16), max(n_held[qps]) <= 9,
+          names(rules)[c(1, 7)] == c("equal weight", "minimum variance"),
+          !is.unsorted(us_gov[setdiff(names(rules), "minimum correlation")]))
+```
+
+The columns of @fig-14-weights fall into three groups. Equal weighting,
+inverse volatility and equal risk hold all sixteen series, and their largest
+weight is `r pct(max(unlist(rules[all16])), 0)`. The three quadratic programs
+hold `r max(n_held[qps])` series or fewer. Hierarchical risk parity stands
+between the groups. It holds every series, as the first group does, and gives
+`US_government` `r pct(w_hrp[["US_government"]], 0)`, close to the
+`r pct(w_md[["US_government"]], 0)` of maximum diversification.
+
+@tbl-14-concentration measures the seven portfolios. Besides the annualized
+volatility it reports the Herfindahl index of the
+weights from `HHI()`, the diversification ratio of @eq-14-div-ratio, and the
+effective number of bets $\exp(-\sum_i s_i \ln s_i)$ of @meucci2009, computed
+here from the risk shares. This entropy measure equals $N$ when all risk
+shares are equal and one when a single position carries all the risk.
+
+```{r}
+#| label: concentration
+eff_bets <- function(w) {
+  s <- risk_share(w, S)
+  s <- s[s > 0]
+  exp(-sum(s * log(s)))
+}
+
+conc <- tibble(
+  rule = names(rules),
+  vol  = map_dbl(rules, p_vol),
+  hhi  = map_dbl(rules, HHI),
+  bets = map_dbl(rules, eff_bets),
+  dr   = map_dbl(rules, div_ratio))
+```
+
+```{r}
+#| label: tbl-14-concentration
+#| tbl-cap: "The seven portfolios on the full sample, ordered by annualized volatility."
+#| echo: false
+conc |>
+  mutate(vol = pct(vol), hhi = sprintf("%.3f", hhi), bets = sprintf("%.1f", bets),
+         dr = sprintf("%.2f", dr)) |>
+  kable(align = "lrrrr",
+        col.names = c("", "volatility", "HHI", "effective bets", "diversification ratio"))
+```
+
+```{r}
+#| label: concentration-claims
+#| include: false
+of <- function(col, r) conc[[col]][match(r, conc$rule)]
+stopifnot(min(of("bets", c("inverse volatility", "equal weight"))) > 14,
+          max(of("bets", qps)) == of("bets", "maximum diversification"),
+          of("bets", "hierarchical risk parity") > max(of("bets", qps)))
+```
+
+The risk-based rules form one family, with equal weighting at one end and
+minimum variance at the other. Each rule is a minimum-variance or a
+maximum-diversification problem under a restriction, and on the sixteen
+classes each produces a volatility between the
+`r pct(of("vol", "equal weight"))` of equal weighting and the
+`r pct(of("vol", "minimum variance"))` of minimum variance. Within that range
+the volatility of a rule falls as its weight in `US_government` rises, with
+minimum correlation, which ignores volatilities, as the one exception.
+
+The rules differ most in how they concentrate risk. Equal risk has sixteen
+effective bets by construction, and inverse volatility and equal weighting
+stay above fourteen. Hierarchical risk parity has
+`r sprintf("%.1f", of("bets", "hierarchical risk parity"))`, and the three
+quadratic programs have
+`r sprintf("%.1f", of("bets", "maximum diversification"))` or fewer, down to
+`r sprintf("%.1f", of("bets", "minimum variance"))` for minimum variance.
+
+## The Family Out of Sample {#sec-14-risk-based-allocation-oos}
+
+Full-sample weights describe what each rule holds, and the backtest of
+@sec-25-backtesting-theory measures what it would have earned. The register of
+that chapter already contains equal weighting, inverse volatility and minimum
+variance. This section adds the other four rules under its protocol, a
+60-month estimation window with monthly rebalancing from model year 11.
+
+`pm_strategy()` accepts a weighting rule in place of an optimizer. The wrapper
+`as_strategy()` turns a function of the covariance matrix into such a rule,
+and `pm_backtest()` runs the four new rules together with the three old ones.
+The chunk then asserts that the run reproduces the register for the rules it
+already holds and adds to every Sharpe ratio the standard error of @eq-25-se.
+@tbl-14-oos shows the result.
+
+```{r}
+#| label: oos-run
+register    <- pm_book_strategies()
+as_strategy <- function(name, label, rule) pm_strategy(
+  name, label = label, metric = "ann_vol", spec = register$equal_weight$spec,
+  weight_fun = function(R, portfolio, ...) {
+    out <- equal.weight(R, portfolio)           # the class pm_backtest() expects
+    out$weights[] <- rule(stats::cov(R))[names(out$weights)]
+    out
+  })
+
+family <- c(
+  unclass(register[c("equal_weight", "inverse_vol", "min_variance")]),
+  list(as_strategy("equal_risk", "Equal risk contribution", risk_budget),
+       as_strategy("hrp", "Hierarchical risk parity", hrp),
+       as_strategy("min_corr", "Minimum correlation", min_corr),
+       as_strategy("max_div", "Maximum diversification", max_div)))
+
+window    <- 60L
+first_oos <- 121L                               # the register's first out-of-sample month
+bt <- pm_backtest(R[(first_oos - window):nrow(R), ], strategies = family,
+                  riskfree = sim_riskfree_monthly, estimation_window = window,
+                  rebalance_on = "months", verbose = FALSE)
+
+run <- filter(bt$metrics, basis == "gross")
+reg <- read_csv("output/tables/oos-sweep.csv", show_col_types = FALSE) |>
+  filter(universe == "classes", window == 60, frequency == "months", basis == "gross")
+shared <- intersect(run$strategy, reg$strategy)
+stopifnot(length(shared) == 3L, all(run$n_failed == 0),
+          all.equal(run$sharpe[match(shared, run$strategy)],
+                    reg$sharpe[match(shared, reg$strategy)]))
+
+Tn  <- run$n_periods[1] - 1L                    # months held out of sample
+oos <- run |>
+  mutate(se = sqrt((1 + (sharpe / sqrt(12))^2 / 2) / Tn) * sqrt(12)) |>
+  arrange(desc(sharpe))
+```
+
+```{r}
+#| label: tbl-14-oos
+#| tbl-cap: "The risk-based rules out of sample, gross of costs. The standard error of the Sharpe ratio follows @lo2002."
+#| echo: false
+oos |>
+  transmute(label, sharpe = sprintf("%.2f", sharpe), se = sprintf("%.2f", se),
+            vol = pct(ann_vol), turnover = pct(ann_turnover, 0)) |>
+  kable(align = "lrrrr",
+        col.names = c("", "Sharpe ratio", "standard error", "volatility", "turnover a year"))
+```
+
+```{r}
+#| label: oos-claims
+#| include: false
+to <- function(s) oos$ann_turnover[match(s, oos$strategy)]
+stopifnot(model_year(zoo::index(R)[first_oos]) == 11L, Tn == nrow(R) - first_oos + 1L,
+          all(outer(oos$sharpe - 1.96 * oos$se, oos$sharpe + 1.96 * oos$se, `<=`)),
+          which.min(oos$ann_turnover) == match("equal_weight", oos$strategy),
+          which.max(oos$ann_turnover) == match("hrp", oos$strategy))
+qp_to <- range(to(c("min_variance", "min_corr", "max_div")))
+```
+
+The run reproduces the three rows of the register, so the four new rows stand
+on the same footing as the old ones. The standard errors are close to
+`r sprintf("%.2f", mean(oos$se))` for every rule, while the Sharpe ratios span
+`r sprintf("%.2f", min(oos$sharpe))` to `r sprintf("%.2f", max(oos$sharpe))`.
+Every 95% interval overlaps every other, so @tbl-14-oos does not rank the
+rules.
+
+Turnover is arithmetic on the trades and carries no sampling error. It runs
+from `r pct(to("equal_weight"), 0)` a year for equal weighting
+to `r pct(to("hrp"), 0)` for hierarchical risk parity, whose tree is estimated
+again every month, and the three quadratic programs trade between
+`r pct(qp_to[1], 0)` and `r pct(qp_to[2], 0)`.
+@sec-23-rebalancing-application converts turnover of this size into the Sharpe
+ratio that a rule gives up to its own trading. The rows therefore show that
+every rule runs out of sample without a failed period, and what each costs to
+run. They do not show that one rule earns more than another.
+
+All rules except equal weighting depend on an estimate of the covariance
+matrix. @salcher2026 run four of them, minimum variance, inverse volatility,
+maximum diversification and minimum correlation, beside strategies that use
+return forecasts, and measure how far each falls short of the attainable
+Sharpe ratio. The covariance matrix also changes over the sample.
+@sec-07-covariance-matrix-application found that the sixteen series move far
+more closely together in the credit crisis than outside the four episodes, so
+risk shares that are equal on the full sample are unequal within that episode,
+which @sec-19-regimes-theory takes up. The tree of hierarchical risk parity is
+itself an estimate, and @sec-15-hierarchical-allocation-theory replaces it with
+a hierarchy that the investor specifies.
+
+## Key Takeaways {.unnumbered}
+
+- Volatility splits exactly into one risk contribution per position. Capital
+  shares and risk shares coincide when marginal risks are equal, the
+  first-order condition of minimum variance.
+- A risk budget fixes the risk shares and solves for the weights. The problem
+  is convex, coordinate descent solves it for any budget, and inverse
+  volatility solves the equal budget under equal correlations.
+- Minimum correlation, maximum diversification and hierarchical risk parity
+  are restricted or transformed minimum-variance problems, and every rule is
+  the tangency portfolio under equal expected returns or equal Sharpe ratios.
+- `optimize.portfolio()` accepts a `risk_budget` objective and solves it with
+  none of the solvers tested here, so a risk-budget portfolio is computed
+  directly and its risk shares are asserted.
+- On the sixteen classes every rule has a volatility between those of minimum
+  variance and equal weighting. Out of sample their Sharpe ratios cannot be
+  told apart, and what can be measured is turnover.
+
+## Exercises {.unnumbered}
+
+1. Use the argument `b` of `risk_budget()` to give equities 40% of the risk,
+   government bonds 30%, credit 20% and the commodity series 10%, split
+   equally within each class. Compare risk and capital shares by class on
+   the full sample and on the credit-crisis months from `in_episode()`. What
+   follows for a mandate written as a risk budget?
+2. Add a seventeenth series that copies `US_equity` with a small independent
+   error and recompute the seven portfolios. Which rules leave the combined
+   weight of the two US equity series unchanged, and why?
+3. Replace the single linkage in `tree_order()` by average linkage and by
+   Ward's method [@raffinot2018], and add both variants to the backtest with
+   `as_strategy()`. Does a different tree lower the turnover of hierarchical
+   risk parity?

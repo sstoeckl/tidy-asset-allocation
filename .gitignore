@@ -88,3 +88,7 @@ Rplots.pdf
 !/assets/cover/cover-wide.png
 
 __pycache__/
+
+# The pilot chapters render standalone beside their sources; the pages and the
+# assembled reading page are rebuilt on demand (tools/build-pilot.py).
+/pilot/*.html

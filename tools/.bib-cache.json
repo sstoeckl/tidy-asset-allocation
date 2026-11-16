@@ -753,6 +753,12 @@
   "title": "The fundamental law of active management",
   "year": 1989
  },
+ "griveaubillion2013": {
+  "container": "SSRN Electronic Journal",
+  "doi": "10.2139/ssrn.2325255",
+  "title": "A Fast Algorithm for Computing High-Dimensional Risk Parity Portfolios",
+  "year": 2013
+ },
  "gu2020": {
   "container": "The Review of Financial Studies",
   "doi": "10.1093/rfs/hhaa009",
@@ -1016,6 +1022,12 @@
   "doi": "10.1111/j.1540-6261.1976.tb01961.x",
   "title": "SKEWNESS PREFERENCE AND THE VALUATION OF RISK ASSETS*",
   "year": 1976
+ },
+ "kremer2018": {
+  "container": "Annals of Operations Research",
+  "doi": "10.1007/s10479-017-2467-6",
+  "title": "Risk minimization in multi-factor portfolios: What is the best strategy?",
+  "year": 2018
  },
  "kritzman2010": {
   "container": "Financial Analysts Journal",
